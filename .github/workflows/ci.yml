@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" 2>/dev/null || pip install -e .
+          pip install pytest pytest-asyncio
+
+      - name: Run unit tests
+        run: python -m pytest tests/ -v --tb=short -x
+
+      - name: Run Layer 1 eval (dry-run structure check)
+        run: |
+          python -c "
+          from eval.layers.hard_rules import run_layer1
+          report = '## 标题\n\nTest\n## 核心贡献\n\nC\n## 方法概述\n\nM\n## 关键实验\n\nE\n## 局限性\n\nL\n## 引用\n\n- [1] https://example.com — ref'
+          result = run_layer1(report, {'must_include': ['Test'], 'min_citations': 1})
+          assert result['pass'], f'Layer 1 gate failed: {result}'
+          print('Layer 1 structural check: PASS')
+          "
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Type check
+        working-directory: frontend
+        run: npx tsc --noEmit
