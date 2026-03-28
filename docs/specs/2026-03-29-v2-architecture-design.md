@@ -27,7 +27,9 @@ Replace `create_react_agent(llm, tools)` with a hand-built `StateGraph` where ev
 ### 2.2 Graph Topology
 
 ```
-input_parse → retrieve_metadata → retrieve_evidence → generate_report → verify_claims → apply_abstention → format_output
+                          ┌──[arxiv]──→ retrieve_metadata → download_pdf ─┐
+input_parse ──┤                                                           ├──→ retrieve_evidence → generate_report → verify_claims → apply_abstention → format_output
+                          └──[pdf]──→ extract_pdf_metadata ───────────────┘
 ```
 
 Nodes:
@@ -36,16 +38,24 @@ Nodes:
 |------|-------|--------|------------|
 | `input_parse` | Raw user input (arXiv URL/ID or PDF bytes) | `ParsedInput(source_type, arxiv_id?, pdf_text?)` | `extract_text_from_pdf_bytes` (if PDF) |
 | `retrieve_metadata` | `arxiv_id` | `PaperMetadata(title, authors, abstract, pdf_url, published)` | `get_arxiv_paper_info` |
+| `download_pdf` | `metadata.pdf_url` | Populates `pdf_text` from arXiv PDF | `extract_text_from_pdf_bytes` via HTTP download |
+| `extract_pdf_metadata` | `pdf_text` | Partial `PaperMetadata(title, authors)` extracted from PDF header text via LLM | LLM call |
 | `retrieve_evidence` | `PaperMetadata` + `pdf_text` | `EvidenceBundle(rag_results[], web_results[])` | `rag_search`, `fetch_webpage_text` (parallel) |
 | `generate_report` | `PaperMetadata` + `EvidenceBundle` | `DraftReport(sections{}, claims[], citations[])` | LLM call with structured output |
 | `verify_claims` | `DraftReport` | `VerifiedReport(claims[] with grounding_status, source_tier)` | LLM judge + HTTP HEAD for URL reachability |
 | `apply_abstention` | `VerifiedReport` | `FinalReport(claims[] with abstention markers)` | Rule-based: ungrounded claims get uncertainty label |
-| `format_output` | `FinalReport` | Markdown string with citation list | Pure formatting |
+| `format_output` | `FinalReport` | Markdown string with citation list | Pure formatting; includes internal structure repair if sections missing |
+
+**Note on `generate_report` node:** If the LLM output lacks a citations section on first pass, the node internally retries once with a repair prompt (preserving the existing repair logic from `report.py`). This is an internal retry, not a graph-level loop.
 
 ### 2.3 State Schema
 
 ```python
+from typing import Annotated
+import operator
+
 class AgentState(TypedDict):
+    raw_input: str                                              # Original user input for tracing
     source_type: Literal["arxiv", "pdf"]
     arxiv_id: str | None
     pdf_text: str | None
@@ -54,15 +64,19 @@ class AgentState(TypedDict):
     draft_report: DraftReport | None
     verified_report: VerifiedReport | None
     final_report: FinalReport | None
-    messages: list[BaseMessage]
-    errors: list[str]
+    tokens_used: Annotated[int, operator.add]                   # Accumulated token count across nodes
+    errors: Annotated[list[str], operator.add]                  # Per-node errors, appended not overwritten
 ```
+
+**Note:** `messages: list[BaseMessage]` is removed from shared state. LLM conversation history is scoped per-node (each node builds its own message list for its LLM call). This avoids cross-node message pollution and simplifies the state schema.
 
 ### 2.4 Conditional Edges
 
-- `input_parse` → if `source_type == "arxiv"`: `retrieve_metadata`; if `source_type == "pdf"`: skip to `retrieve_evidence` (metadata extracted from PDF text)
+- `input_parse` → if `source_type == "arxiv"`: `retrieve_metadata` → `download_pdf`; if `source_type == "pdf"`: `extract_pdf_metadata`
+- Both branches converge at `retrieve_evidence`
 - `verify_claims` → if all claims grounded: skip `apply_abstention`; else: `apply_abstention`
-- Any node error → append to `errors`, continue to next node (graceful degradation, not hard fail)
+- Any node error → append to `errors` (keyed by node name, e.g. `"retrieve_metadata: arXiv API timeout"`), continue to next node (graceful degradation, not hard fail)
+- **Per-node timeouts:** LLM calls default 120s; HTTP fetches 30s; overall graph execution 300s. Exceeded timeout → append error + continue
 
 ---
 
@@ -82,15 +96,70 @@ Classification: URL domain regex matching, stored as a configurable YAML/JSON ma
 
 Each claim in the generated report must be structured as:
 
+All domain models use Pydantic `BaseModel` (not `@dataclass`) for JSON serialization, validation, and FastAPI integration. `TypedDict` is reserved for `AgentState` (LangGraph requirement).
+
 ```python
-@dataclass
-class Claim:
+class Citation(BaseModel):
+    label: str                        # e.g. "[1]"
+    url: str
+    reason: str                       # Why this source is cited
+    source_tier: Literal[1, 2, 3] | None = None   # Populated by verify_claims
+    reachable: bool | None = None                  # Populated by verify_claims
+
+class Claim(BaseModel):
     text: str                         # The claim statement
     citation_labels: list[str]        # Which citations support it
-    grounding_status: Literal["grounded", "partial", "ungrounded", "abstained"]
-    evidence_excerpt: str | None      # Excerpt from source that supports the claim
-    confidence: float                 # 0.0–1.0, from LLM judge
+    grounding_status: Literal["grounded", "partial", "ungrounded", "abstained"] = "ungrounded"
+    evidence_excerpt: str | None = None  # Excerpt from source that supports the claim
+
+class PaperMetadata(BaseModel):
+    title: str
+    authors: list[str]
+    abstract: str
+    pdf_url: str | None = None
+    published: str | None = None
+
+class RagResult(BaseModel):
+    text: str
+    doc_id: str
+    score: float
+
+class WebResult(BaseModel):
+    url: str
+    text: str
+    status_code: int
+
+class EvidenceBundle(BaseModel):
+    rag_results: list[RagResult]
+    web_results: list[WebResult]
+
+class GroundingStats(BaseModel):
+    total_claims: int
+    grounded: int
+    partial: int
+    ungrounded: int
+    abstained: int
+    tier1_ratio: float
+
+class DraftReport(BaseModel):
+    sections: dict[str, str]          # heading → content
+    claims: list[Claim]
+    citations: list[Citation]
+
+class VerifiedReport(BaseModel):
+    sections: dict[str, str]
+    claims: list[Claim]               # with grounding_status populated
+    citations: list[Citation]         # with source_tier + reachable populated
+
+class FinalReport(BaseModel):
+    sections: dict[str, str]
+    claims: list[Claim]               # with abstention markers applied
+    citations: list[Citation]
+    grounding_stats: GroundingStats
 ```
+
+The existing `src/retrieval/citations.py` `Citation` dataclass is superseded by the Pydantic `Citation` model above; the old module will be removed during Phase 1 migration.
+The existing `src/validators/citations_validator.py` `has_citations_section()` is absorbed into `format_output` node and Layer 1 eval checks; the old module will be removed.
 
 **Verification process (in `verify_claims` node):**
 1. For each claim, retrieve the cited source content (from evidence bundle or HTTP fetch)
@@ -128,11 +197,11 @@ class Claim:
 |-----------|-------|-------|
 | Single paper (arXiv URL) | 8 | CS×2, Bio×2, Physics×2, Math×2; includes 1 long paper (>30 pages) |
 | Single paper (PDF upload) | 4 | 1 scanned PDF (expect graceful fail), 1 non-English |
-| Multi-paper survey | 3 | 2–3 related papers per case |
+| Sequential multi-paper (loop) | 3 | Run the single-paper pipeline 2–3 times and concatenate; no cross-paper synthesis in v2 |
 | Claim-evidence gold | 3 | Pre-annotated claims with known grounding status |
 | Boundary/error | 2 | Non-existent arXiv ID, unreachable URL |
 
-Cases stored in `eval/cases.jsonl`. Each case:
+Cases stored in `eval/cases.jsonl`. Standard case:
 ```json
 {
   "id": "cs-transformer-01",
@@ -142,6 +211,32 @@ Cases stored in `eval/cases.jsonl`. Each case:
   "expected_min_citations": 3,
   "expected_min_tier1_ratio": 0.5,
   "known_claims": null
+}
+```
+
+Gold claim-evidence case (for the 3 specialized eval cases):
+```json
+{
+  "id": "gold-claim-attention-01",
+  "task_type": "claim_evidence_gold",
+  "input": {"arxiv_url_or_id": "1706.03762"},
+  "expected_sections": ["标题", "核心贡献", "方法概述", "关键实验", "局限性", "引用"],
+  "expected_min_citations": 3,
+  "expected_min_tier1_ratio": 0.5,
+  "known_claims": [
+    {
+      "text": "Transformer 完全摒弃了循环和卷积结构，仅依赖注意力机制",
+      "expected_grounding": "grounded",
+      "source_excerpt": "dispensing with recurrence and convolutions entirely",
+      "source_url": "https://arxiv.org/abs/1706.03762"
+    },
+    {
+      "text": "Transformer 在 WMT 2014 英德翻译任务上达到 28.4 BLEU",
+      "expected_grounding": "grounded",
+      "source_excerpt": "28.4 BLEU on the WMT 2014 English-to-German translation task",
+      "source_url": "https://arxiv.org/abs/1706.03762"
+    }
+  ]
 }
 ```
 
@@ -395,11 +490,31 @@ Phase order (each phase is a branch → PR → merge):
 
 ---
 
-## 8. Out of Scope (Deferred)
+## 8. Backward Compatibility & Deprecation
 
-- Multi-paper survey mode (post-v2)
+| Existing Feature | Disposition |
+|------------------|------------|
+| `create_react_agent` in `react_agent.py` | Replaced by `src/graph/builder.py`. Old module kept temporarily with deprecation warning during Phase 1; removed after CLI + API both confirmed working. |
+| `generate_literature_report()` in `report.py` | Refactored to call the new graph internally, preserving the function signature so existing API routes work unchanged until Phase 4. |
+| Chat/multi-turn REPL mode in `cli.py` | Deferred to post-v2. The CLI is updated to use the new graph for single-shot reports. `ConversationStore` / `LongTermMemory` remain in codebase but are not wired into the new graph. |
+| `src/validators/citations_validator.py` | Absorbed into `format_output` node + Layer 1 eval. Module removed in Phase 1. |
+| `src/retrieval/citations.py` (`Citation` dataclass) | Superseded by `src/models/report.py` Pydantic `Citation`. Module removed in Phase 1. |
+
+## 9. Observability & Token Tracking
+
+- Each graph node extracts `token_usage` from `LLMResult.llm_output` (when available) and adds to `AgentState.tokens_used` via the `operator.add` reducer.
+- The `callbacks.py` emitter captures `(node_name, start_time, end_time, tool_calls, tokens_delta)` per node and writes them to both the SSE stream (for frontend) and the trace JSON (for eval).
+- `diffs.md` auto-comparison: a table of per-case pass/fail deltas for L1 and L2 across the two runs, plus aggregate rate changes.
+- Layer 3 human review UX: CLI script (`eval/layers/human.py`) prints each report, prompts for 1–5 ratings per dimension, stores results in `eval/runs/<run>/human_review.jsonl`.
+- SSE reconnection (MVP limitation): no event replay on reconnect. Clients that disconnect will miss intermediate events but can poll `GET /tasks/{id}/result` for the final state. Replay via `last_event_id` deferred to post-MVP.
+
+## 10. Out of Scope (Deferred)
+
+- Multi-paper cross-paper synthesis/survey (post-v2; v2 supports sequential single-paper runs only)
 - Multi-tenant / auth (post-v2)
 - Idea generation workflow (post-v2)
 - Self-built skills framework (post-v2)
+- Chat/multi-turn conversational mode (post-v2)
 - Docker / cloud deployment (Phase 6 or later)
 - Prompt injection defense (post-v2, before public deployment)
+- SSE event replay on reconnect (post-MVP)
