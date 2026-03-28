@@ -16,7 +16,12 @@ def test_normalize_arxiv():
     result = normalize_metadata(state)
     doc = result["normalized_doc"]
     assert doc.metadata.title == "Attention Is All You Need"
+    assert doc.metadata.authors == ["Vaswani"]
+    assert doc.metadata.abstract == "We propose..."
+    assert doc.metadata.pdf_url == "http://arxiv.org/pdf/1706.03762"
     assert doc.document_text == "Full paper text here..."
+    assert doc.document_sections == {}
+    assert doc.source_manifest["title"] == "Attention Is All You Need"
 
 
 def test_normalize_pdf():
@@ -28,6 +33,8 @@ def test_normalize_pdf():
     result = normalize_metadata(state)
     doc = result["normalized_doc"]
     assert doc.metadata.title == "My Paper Title"
+    assert doc.metadata.authors == []
+    assert doc.document_text.startswith("My Paper Title")
 
 
 def test_normalize_safe_abort():
@@ -38,3 +45,4 @@ def test_normalize_safe_abort():
     }
     result = normalize_metadata(state)
     assert result.get("degradation_mode") == "safe_abort"
+    assert "errors" in result
