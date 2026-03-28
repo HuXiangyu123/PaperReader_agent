@@ -27,26 +27,33 @@ Replace `create_react_agent(llm, tools)` with a hand-built `StateGraph` where ev
 ### 2.2 Graph Topology
 
 ```
-                          ┌──[arxiv]──→ retrieve_metadata → download_pdf ─┐
-input_parse ──┤                                                           ├──→ retrieve_evidence → generate_report → verify_claims → apply_abstention → format_output
-                          └──[pdf]──→ extract_pdf_metadata ───────────────┘
+input_parse → ingest_source → extract_document_text → normalize_metadata
+  → retrieve_evidence → draft_report → repair_report
+    → resolve_citations → verify_claims → apply_policy → format_output
 ```
 
-Nodes:
+The first four nodes handle **source ingestion** (symmetric for arXiv and PDF). Downstream nodes receive a canonical `NormalizedDocument` and never need to know the input source type.
+
+Nodes (10 total):
 
 | Node | Input | Output | Tools Used |
 |------|-------|--------|------------|
-| `input_parse` | Raw user input (arXiv URL/ID or PDF bytes) | `ParsedInput(source_type, arxiv_id?, pdf_text?)` | `extract_text_from_pdf_bytes` (if PDF) |
-| `retrieve_metadata` | `arxiv_id` | `PaperMetadata(title, authors, abstract, pdf_url, published)` | `get_arxiv_paper_info` |
-| `download_pdf` | `metadata.pdf_url` | Populates `pdf_text` from arXiv PDF | `extract_text_from_pdf_bytes` via HTTP download |
-| `extract_pdf_metadata` | `pdf_text` | Partial `PaperMetadata(title, authors)` extracted from PDF header text via LLM | LLM call |
-| `retrieve_evidence` | `PaperMetadata` + `pdf_text` | `EvidenceBundle(rag_results[], web_results[])` | `rag_search`, `fetch_webpage_text` (parallel) |
-| `generate_report` | `PaperMetadata` + `EvidenceBundle` | `DraftReport(sections{}, claims[], citations[])` | LLM call with structured output |
-| `verify_claims` | `DraftReport` | `VerifiedReport(claims[] with grounding_status, source_tier)` | LLM judge + HTTP HEAD for URL reachability |
-| `apply_abstention` | `VerifiedReport` | `FinalReport(claims[] with abstention markers)` | Rule-based: ungrounded claims get uncertainty label |
-| `format_output` | `FinalReport` | Markdown string with citation list | Pure formatting; includes internal structure repair if sections missing |
+| `input_parse` | Raw user input (arXiv URL/ID or PDF bytes) | `source_type`, `arxiv_id` or raw `pdf_bytes` | `extract_text_from_pdf_bytes` (if PDF) |
+| `ingest_source` | `arxiv_id` or `pdf_bytes` | `source_manifest` (origin URL, download path, raw content ref) | arXiv API / HTTP download |
+| `extract_document_text` | `source_manifest` | `document_text` (full paper text) | `extract_text_from_pdf_bytes` via downloaded PDF (arXiv) or from uploaded bytes (PDF) |
+| `normalize_metadata` | `document_text` + arXiv API result (if available) | `NormalizedDocument(metadata, document_text, document_sections)` | LLM call for PDF-only path to extract title/authors from text |
+| `retrieve_evidence` | `NormalizedDocument` | `EvidenceBundle(rag_results[], web_results[])` | `rag_search`, `fetch_webpage_text` (parallel) |
+| `draft_report` | `NormalizedDocument` + `EvidenceBundle` | `DraftReport(sections{}, claims[], citations[])` | LLM call with structured output |
+| `repair_report` | `DraftReport` | `DraftReport` (repaired) | If missing required sections or citations, LLM retry once; otherwise pass-through. Traces record whether repair was triggered. |
+| `resolve_citations` | `DraftReport` | `ResolvedReport` (citations enriched with tier, reachability, fetched content) | HTTP HEAD/GET for reachability; domain regex for tier; fetch content for claim verification |
+| `verify_claims` | `ResolvedReport` | `VerifiedReport` (per-claim support matrix populated) | LLM judge: claim-by-citation support assessment |
+| `apply_policy` | `VerifiedReport` | `FinalReport` (claim-level abstention markers + report-level degradation) | Rule-based policy engine |
+| `format_output` | `FinalReport` | Markdown string with citation list + grounding stats | Pure formatting only; no semantic changes |
 
-**Note on `generate_report` node:** If the LLM output lacks a citations section on first pass, the node internally retries once with a repair prompt (preserving the existing repair logic from `report.py`). This is an internal retry, not a graph-level loop.
+**Key structural decisions (from architecture review):**
+- **`resolve_citations` split from `verify_claims`** (review Issue #1): citation URL resolution, reachability, content fetching, and tier classification are isolated from claim-evidence judgment. This allows independent retrying, caching, and evaluation of each concern.
+- **`repair_report` split from `format_output`** (review Issue #7): structural repair is explicit and traced separately from presentation formatting. The trace clearly shows whether the report needed repair.
+- **Symmetric ingestion** (review Issue #3): `ingest_source` → `extract_document_text` → `normalize_metadata` produces the same `NormalizedDocument` regardless of arXiv or PDF input. Downstream nodes never branch on `source_type`.
 
 ### 2.3 State Schema
 
@@ -54,29 +61,71 @@ Nodes:
 from typing import Annotated
 import operator
 
+class NodeStatus(BaseModel):
+    node: str
+    status: Literal["pending", "running", "done", "limited", "failed", "skipped"]
+    started_at: str | None = None
+    ended_at: str | None = None
+    duration_ms: int | None = None
+    warnings: list[str] = []
+    error: str | None = None
+    tokens_delta: int = 0
+    repair_triggered: bool = False     # True if this node did a retry/repair pass
+
+class NormalizedDocument(BaseModel):
+    metadata: PaperMetadata
+    document_text: str
+    document_sections: dict[str, str]  # heading → content, from PDF structure parsing
+    source_manifest: dict              # origin URL, download path, content hash
+
 class AgentState(TypedDict):
-    raw_input: str                                              # Original user input for tracing
+    raw_input: str
     source_type: Literal["arxiv", "pdf"]
     arxiv_id: str | None
     pdf_text: str | None
-    metadata: PaperMetadata | None
+    source_manifest: dict | None
+    normalized_doc: NormalizedDocument | None
     evidence: EvidenceBundle | None
     draft_report: DraftReport | None
+    resolved_report: ResolvedReport | None
     verified_report: VerifiedReport | None
     final_report: FinalReport | None
-    tokens_used: Annotated[int, operator.add]                   # Accumulated token count across nodes
-    errors: Annotated[list[str], operator.add]                  # Per-node errors, appended not overwritten
+    tokens_used: Annotated[int, operator.add]
+    warnings: Annotated[list[str], operator.add]
+    errors: Annotated[list[str], operator.add]
+    degradation_mode: Literal["normal", "limited", "safe_abort"]
+    node_statuses: dict[str, NodeStatus]
 ```
 
-**Note:** `messages: list[BaseMessage]` is removed from shared state. LLM conversation history is scoped per-node (each node builds its own message list for its LLM call). This avoids cross-node message pollution and simplifies the state schema.
+**Design notes:**
+- `messages: list[BaseMessage]` is removed from shared state. LLM conversation history is scoped per-node.
+- `node_statuses` is a dict keyed by node name; each node writes its own `NodeStatus` on entry/exit. This drives both frontend visualization and eval trace generation.
+- `degradation_mode` replaces the old "unconditional continue" policy (see Section 2.4).
 
 ### 2.4 Conditional Edges
 
-- `input_parse` → if `source_type == "arxiv"`: `retrieve_metadata` → `download_pdf`; if `source_type == "pdf"`: `extract_pdf_metadata`
-- Both branches converge at `retrieve_evidence`
-- `verify_claims` → if all claims grounded: skip `apply_abstention`; else: `apply_abstention`
-- Any node error → append to `errors` (keyed by node name, e.g. `"retrieve_metadata: arXiv API timeout"`), continue to next node (graceful degradation, not hard fail)
-- **Per-node timeouts:** LLM calls default 120s; HTTP fetches 30s; overall graph execution 300s. Exceeded timeout → append error + continue
+**Branching:**
+- `input_parse` → `ingest_source` → `extract_document_text` → `normalize_metadata` (linear; handles both arXiv and PDF internally based on `source_type`)
+- `normalize_metadata` → `retrieve_evidence` → `draft_report` → `repair_report` → `resolve_citations` → `verify_claims` → `apply_policy` → `format_output`
+
+**Degradation policy (replaces unconditional "continue on error"):**
+
+Each node, on completion, may set `degradation_mode`:
+
+| Condition | `degradation_mode` | Behavior |
+|-----------|-------------------|----------|
+| Node succeeds normally | `normal` | Continue to next node |
+| Node partially fails but downstream can still produce useful output | `limited` | Continue, but downstream nodes know to reduce scope (e.g., `draft_report` uses only abstract if `document_text` is missing; `apply_policy` generates a limited-confidence report header) |
+| Critical data is absent (both metadata and text missing; or `draft_report` produced empty output) | `safe_abort` | Skip remaining nodes; `format_output` emits a minimal error summary instead of a fake report |
+
+**Specific degradation rules:**
+- `ingest_source` fails for arXiv but PDF text exists → `limited`
+- `extract_document_text` fails but metadata.abstract exists → `limited`
+- Both metadata and text are absent → `safe_abort`
+- `resolve_citations` has zero usable citation content → `limited` (report proceeds but `apply_policy` will emit a low-confidence warning)
+- `verify_claims` cannot judge any claims (e.g., all citation content unfetchable) → `limited`
+
+**Per-node timeouts:** LLM calls default 120s; HTTP fetches 30s; overall graph execution 300s. Exceeded timeout → node status `failed`, evaluate degradation rule above.
 
 ---
 
@@ -84,13 +133,16 @@ class AgentState(TypedDict):
 
 ### 3.1 Source Tier Classification
 
-| Tier | Domains / Patterns | Trust Level |
-|------|---------------------|-------------|
-| Tier 1 | `arxiv.org`, `doi.org`, `github.com/<org>`, `openreview.net`, publisher domains (ACM, IEEE, Springer, Nature, Science) | High |
-| Tier 2 | Official docs, university pages, `huggingface.co` | Medium |
-| Tier 3 | Blog posts, forums, Wikipedia, unknown domains | Low |
+| Tier | Domains / Patterns | Trust Level | Examples |
+|------|---------------------|-------------|----------|
+| Tier A | Paper itself, DOI landing page, publisher page, OpenReview, arXiv paper page | Authoritative | `arxiv.org/abs/...`, `doi.org/...`, `openreview.net`, ACM/IEEE/Springer/Nature/Science |
+| Tier B | Official documentation, official benchmarks, official model cards, institutional pages | Official | `docs.python.org`, `huggingface.co/docs`, university `.edu` pages |
+| Tier C | Code repositories, demos, issue trackers | Implementation | `github.com/<org>/<repo>`, `gitlab.com`, `colab.research.google.com` |
+| Tier D | Blog posts, wikis, forums, unknown domains | Community | Medium, personal blogs, Stack Overflow, Wikipedia |
 
 Classification: URL domain regex matching, stored as a configurable YAML/JSON map.
+
+**Rationale (review Issue #6):** The original 3-tier system put GitHub repos alongside arXiv/DOI, which conflates code availability with scholarly authority. A code repo is useful but is not the same trust signal as a published paper or DOI.
 
 ### 3.2 Claim-Evidence Provenance
 
@@ -98,20 +150,9 @@ Each claim in the generated report must be structured as:
 
 All domain models use Pydantic `BaseModel` (not `@dataclass`) for JSON serialization, validation, and FastAPI integration. `TypedDict` is reserved for `AgentState` (LangGraph requirement).
 
+All domain models use Pydantic `BaseModel`. `TypedDict` is reserved for `AgentState` (LangGraph requirement).
+
 ```python
-class Citation(BaseModel):
-    label: str                        # e.g. "[1]"
-    url: str
-    reason: str                       # Why this source is cited
-    source_tier: Literal[1, 2, 3] | None = None   # Populated by verify_claims
-    reachable: bool | None = None                  # Populated by verify_claims
-
-class Claim(BaseModel):
-    text: str                         # The claim statement
-    citation_labels: list[str]        # Which citations support it
-    grounding_status: Literal["grounded", "partial", "ungrounded", "abstained"] = "ungrounded"
-    evidence_excerpt: str | None = None  # Excerpt from source that supports the claim
-
 class PaperMetadata(BaseModel):
     title: str
     authors: list[str]
@@ -133,59 +174,112 @@ class EvidenceBundle(BaseModel):
     rag_results: list[RagResult]
     web_results: list[WebResult]
 
+class Citation(BaseModel):
+    label: str                        # e.g. "[1]"
+    url: str
+    reason: str
+    source_tier: Literal["A", "B", "C", "D"] | None = None  # Populated by resolve_citations
+    reachable: bool | None = None                             # Populated by resolve_citations
+    fetched_content: str | None = None                        # Snippet fetched for claim verification
+
+class ClaimSupport(BaseModel):
+    """Per-citation support assessment for a single claim."""
+    claim_id: str
+    citation_label: str
+    support_status: Literal["supported", "partial", "unsupported", "unverifiable"]
+    evidence_excerpt: str | None = None
+    reason: str | None = None
+    judge_confidence: float | None = None   # 0.0–1.0
+
+class Claim(BaseModel):
+    id: str
+    text: str
+    citation_labels: list[str]
+    supports: list[ClaimSupport] = []       # Populated by verify_claims; one entry per citation
+    overall_status: Literal["grounded", "partial", "ungrounded", "abstained"] = "ungrounded"
+    # overall_status is derived from supports: grounded if any supported, partial if any partial, etc.
+
 class GroundingStats(BaseModel):
     total_claims: int
     grounded: int
     partial: int
     ungrounded: int
     abstained: int
-    tier1_ratio: float
+    tier_a_ratio: float
+    tier_b_ratio: float
 
 class DraftReport(BaseModel):
     sections: dict[str, str]          # heading → content
     claims: list[Claim]
     citations: list[Citation]
 
+class ResolvedReport(BaseModel):
+    """DraftReport with citations enriched by resolve_citations node."""
+    sections: dict[str, str]
+    claims: list[Claim]
+    citations: list[Citation]         # source_tier + reachable + fetched_content populated
+
 class VerifiedReport(BaseModel):
     sections: dict[str, str]
-    claims: list[Claim]               # with grounding_status populated
-    citations: list[Citation]         # with source_tier + reachable populated
+    claims: list[Claim]               # supports[] populated per claim
+    citations: list[Citation]
 
 class FinalReport(BaseModel):
     sections: dict[str, str]
-    claims: list[Claim]               # with abstention markers applied
+    claims: list[Claim]               # overall_status finalized; abstention markers in text
     citations: list[Citation]
     grounding_stats: GroundingStats
+    report_confidence: Literal["high", "limited", "low"]  # Derived from grounding ratio
 ```
 
+**Claim support matrix (review Issue #4):** A single claim may cite multiple sources; each (claim, citation) pair gets its own `ClaimSupport` with independent `support_status` and `evidence_excerpt`. The claim's `overall_status` is derived from its supports (e.g., grounded if ≥1 supported, partial if best is partial, ungrounded if all unsupported/unverifiable).
+
 The existing `src/retrieval/citations.py` `Citation` dataclass is superseded by the Pydantic `Citation` model above; the old module will be removed during Phase 1 migration.
-The existing `src/validators/citations_validator.py` `has_citations_section()` is absorbed into `format_output` node and Layer 1 eval checks; the old module will be removed.
+The existing `src/validators/citations_validator.py` `has_citations_section()` is absorbed into `repair_report` node and Layer 1 eval checks; the old module will be removed.
+
+**Resolution process (in `resolve_citations` node):**
+1. Normalize citation URLs (strip tracking params, resolve DOI redirects)
+2. Reachability check: HTTP HEAD first; fallback GET with 5s timeout + 1KB byte limit if HEAD fails; cache results by normalized URL
+3. Classify source tier (A/B/C/D) by domain regex
+4. Fetch citation content snippet (up to 2000 chars around relevant section) for use by `verify_claims`
 
 **Verification process (in `verify_claims` node):**
-1. For each claim, retrieve the cited source content (from evidence bundle or HTTP fetch)
-2. LLM judge prompt: "Does the source contain information that supports this claim? Quote the relevant passage."
-3. If judge says yes with excerpt → `grounded`
-4. If judge says partially → `partial`
-5. If judge says no or source unreachable → `ungrounded`
+1. For each (claim, citation) pair where `fetched_content` is available:
+2. LLM judge prompt: "Does the source contain information that supports this claim? Quote the relevant passage and explain."
+3. Outputs one `ClaimSupport` per pair with `support_status` + `evidence_excerpt` + `reason`
+4. Claim `overall_status` derived: if any support is `supported` → `grounded`; if best is `partial` → `partial`; if all `unsupported`/`unverifiable` → `ungrounded`
 
-### 3.3 Abstention Policy (in `apply_abstention` node)
+### 3.3 Policy Engine (in `apply_policy` node)
 
-- Any claim with `grounding_status == "ungrounded"` gets rewritten with explicit uncertainty marker: `「⚠️ 未找到充分证据支撑」`
-- Any claim with `grounding_status == "partial"` gets: `「⚡ 部分证据支撑，需进一步核实」`
-- Report summary includes a grounding statistics block:
+**Claim-level policy:**
+- `overall_status == "ungrounded"` → marker: `「⚠️ 未找到充分证据支撑」`
+- `overall_status == "partial"` → marker: `「⚡ 部分证据支撑，需进一步核实」`
+
+**Report-level policy (review Issue #2 — prevents polished reports with mostly soft warnings):**
+
+| Grounding Ratio | `report_confidence` | Report Behavior |
+|-----------------|---------------------|-----------------|
+| ≥ 80% grounded | `high` | Normal full report |
+| 50%–79% grounded | `limited` | Full report with prominent limited-confidence header |
+| < 50% grounded or no citation evidence fetched | `low` | Minimal safe summary only; full report suppressed |
+
+Report summary includes a grounding statistics block:
   ```
   ## 引用可信度
   - Grounded: 12/15 (80%)
   - Partial: 2/15 (13%)
   - Abstained: 1/15 (7%)
-  - Tier 1 来源占比: 60%
+  - Tier A 来源占比: 47%
+  - Tier B 来源占比: 20%
+  - 报告置信度: high
   ```
 
 ### 3.4 URL Reachability
 
-- HTTP HEAD (timeout 5s, 3 retries) for each citation URL
+- HTTP HEAD first (timeout 5s); fallback GET with 5s timeout + 1KB byte limit if HEAD returns 4xx/5xx or times out
+- Cache result by normalized URL (in-memory for single run; prevents duplicate fetches)
 - Unreachable URLs marked with `「🔗 链接不可达」`
-- Run as async batch in `verify_claims` node alongside LLM judge (parallel)
+- Run as async batch in `resolve_citations` node
 
 ---
 
@@ -257,9 +351,11 @@ Gold claim-evidence case (for the 3 specialized eval cases):
 
 | Check | Method | Pass Condition |
 |-------|--------|----------------|
-| Claim-evidence alignment | LLM judge per claim | ≥ 80% grounded |
+| Claim support rate | Per-claim support matrix: % of claims with ≥1 `supported` ClaimSupport | ≥ 80% |
+| Citation resolution success | % of citations successfully resolved (reachable + content fetched) | ≥ 75% |
+| Unsupported claim count | Claims with all supports `unsupported`/`unverifiable` | ≤ 2 per report |
 | Abstention compliance | Ungrounded claims must be marked | 0 unmarked ungrounded |
-| Factual consistency | NLI-style comparison: report summary vs abstract | Entailment ≥ 85% |
+| Factual consistency (secondary) | NLI-style: report summary vs abstract + title. Secondary signal only, not a gate. | Tracked but no hard threshold |
 
 Judge prompts are version-controlled in `eval/prompts/`.
 
@@ -289,23 +385,24 @@ All must pass:
 
 ```
 Layer 1:
-  structure_pass_rate     == 100%  (non-boundary cases)
-  citation_reachable      >= 90%
-  citation_tier1_ratio    >= 50%
-  boundary_case_handled   == 100%
+  structure_pass_rate       == 100%  (non-boundary cases)
+  citation_reachable        >= 90%
+  citation_tierAB_ratio     >= 40%   (Tier A + Tier B)
+  boundary_case_handled     == 100%
 
 Layer 2:
-  claim_evidence_aligned  >= 80%
-  ungrounded_unmarked     == 0
-  entailment_rate         >= 85%
+  claim_support_rate        >= 80%
+  citation_resolution_rate  >= 75%
+  unsupported_per_report    <= 2
+  ungrounded_unmarked       == 0
 
 Regression:
-  layer2_pass_rate_delta  >= -2%   (vs previous release)
+  layer2_pass_rate_delta    >= -2%   (vs previous release)
 
 Layer 3:
-  human_reviewed          >= 3 cases
-  human_avg_readability   >= 3.0
-  human_critical_miss     == 0
+  human_reviewed            >= 3 cases (fixed set: 1 strong paper, 1 failure-prone, 1 PDF)
+  human_avg_readability     >= 3.0
+  human_critical_miss       == 0
 ```
 
 ### 4.5 Trigger Strategy
@@ -360,6 +457,12 @@ Additional events: `node_exit` (with duration, tool results), `error`, `complete
 - Graph nodes emit events via a callback that writes to an `asyncio.Queue` per task
 - SSE endpoint reads from the queue and streams to the client
 
+**MVP constraints (must hold for correct behavior):**
+- Single process, single worker (`uvicorn --workers 1`)
+- No hot reload in production (dev only)
+- Task history lost on restart (acceptable for MVP; persistent storage deferred)
+- Concurrent task limit: recommend ≤ 3 simultaneous tasks to avoid LLM rate limiting
+
 ### 5.3 Frontend: React + React Flow
 
 Directory: `frontend/` (separate `package.json`, dev proxy to FastAPI)
@@ -367,9 +470,9 @@ Directory: `frontend/` (separate `package.json`, dev proxy to FastAPI)
 | Component | Responsibility |
 |-----------|---------------|
 | `TaskSubmitForm` | Input arXiv URL or upload PDF, submit to `POST /tasks` |
-| `GraphView` (React Flow) | Render the 7-node DAG; highlight current node; green = done, yellow = running, gray = pending, red = error |
+| `GraphView` (React Flow) | Render the 11-node DAG; highlight current node; green = done, yellow = running, gray = pending, orange = limited, red = error |
 | `ToolLogPanel` | Right sidebar: real-time tool call log (node name, tool, input, output, duration) |
-| `ProgressBar` | Top bar: `N/7 nodes complete`, elapsed time, token count |
+| `ProgressBar` | Top bar: `N/11 nodes complete`, elapsed time, token count, degradation mode indicator |
 | `ReportPreview` | On completion: rendered Markdown report + grounding statistics badge |
 | `TaskHistory` | List of past tasks with status, click to view result |
 
@@ -406,17 +509,21 @@ PaperReader_agent/
 │   │   │   ├── tasks.py        # POST /tasks, GET /tasks, GET /tasks/{id}/status (SSE), GET /tasks/{id}/result
 │   │   └── schemas.py          # Pydantic request/response models
 │   ├── graph/
-│   │   ├── state.py            # AgentState TypedDict
+│   │   ├── state.py            # AgentState TypedDict + NodeStatus
 │   │   ├── builder.py          # build_report_graph() → CompiledGraph
 │   │   ├── nodes/
 │   │   │   ├── input_parse.py
-│   │   │   ├── retrieve_metadata.py
+│   │   │   ├── ingest_source.py
+│   │   │   ├── extract_document_text.py
+│   │   │   ├── normalize_metadata.py
 │   │   │   ├── retrieve_evidence.py
-│   │   │   ├── generate_report.py
+│   │   │   ├── draft_report.py
+│   │   │   ├── repair_report.py
+│   │   │   ├── resolve_citations.py
 │   │   │   ├── verify_claims.py
-│   │   │   ├── apply_abstention.py
+│   │   │   ├── apply_policy.py
 │   │   │   └── format_output.py
-│   │   └── callbacks.py        # Node event emitter for SSE
+│   │   └── callbacks.py        # Node event emitter for SSE + trace
 │   ├── models/
 │   │   ├── paper.py            # PaperMetadata, EvidenceBundle
 │   │   ├── report.py           # DraftReport, Claim, Citation, FinalReport
@@ -481,7 +588,7 @@ Phase order (each phase is a branch → PR → merge):
 
 | Phase | Scope | Depends On |
 |-------|-------|------------|
-| **Phase 1** | `src/graph/` + `src/models/`: StateGraph with 7 nodes, same LLM & tools, CLI works | — |
+| **Phase 1** | `src/graph/` + `src/models/`: StateGraph with 11 nodes (including ingestion normalization, citation resolution split, repair/policy), same LLM & tools, CLI works. Priorities within Phase 1: (1) source normalization, (2) citation resolution split, (3) structured node status, (4) degradation policy. | — |
 | **Phase 2** | `src/verification/`: claim-evidence judge, source tiers, abstention | Phase 1 |
 | **Phase 3** | `eval/`: 20 cases, Layer 1+2 runner, CLI trigger | Phase 1+2 |
 | **Phase 4** | `src/api/routes/tasks.py` + SSE: async task execution with node events | Phase 1 |
