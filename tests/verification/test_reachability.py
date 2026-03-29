@@ -1,4 +1,4 @@
-import pytest
+import asyncio
 from unittest.mock import patch, MagicMock, AsyncMock
 
 from src.verification.reachability import check_url_reachable, check_url_reachable_sync
@@ -71,8 +71,7 @@ def test_sync_head_404_get_200():
 # --- Async tests ---
 
 
-@pytest.mark.asyncio
-async def test_async_head_success():
+def test_async_head_success():
     with patch("src.verification.reachability.httpx.AsyncClient") as MockClient:
         mock_client = AsyncMock()
         mock_resp = MagicMock()
@@ -82,11 +81,10 @@ async def test_async_head_success():
         mock_client.__aexit__ = AsyncMock(return_value=False)
         MockClient.return_value = mock_client
 
-        assert await check_url_reachable("https://arxiv.org") is True
+        assert asyncio.run(check_url_reachable("https://arxiv.org")) is True
 
 
-@pytest.mark.asyncio
-async def test_async_both_fail():
+def test_async_both_fail():
     with patch("src.verification.reachability.httpx.AsyncClient") as MockClient:
         mock_client = AsyncMock()
         mock_client.head.side_effect = Exception("HEAD fail")
@@ -95,4 +93,4 @@ async def test_async_both_fail():
         mock_client.__aexit__ = AsyncMock(return_value=False)
         MockClient.return_value = mock_client
 
-        assert await check_url_reachable("https://dead.com") is False
+        assert asyncio.run(check_url_reachable("https://dead.com")) is False
