@@ -80,8 +80,42 @@ async def task_events_sse(task_id: str):
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+def _run_graph_sync(initial_state: dict, node_events: list) -> dict | None:
+    """Run graph in a thread, streaming node events in real time."""
+    from datetime import datetime, timezone
+
+    from src.graph.builder import build_report_graph
+
+    graph = build_report_graph()
+    final_report = None
+    collected_errors: list[str] = []
+
+    for chunk in graph.stream(initial_state):
+        for node_name, output in chunk.items():
+            if node_name.startswith("__"):
+                continue
+            ts = datetime.now(timezone.utc).isoformat()
+            node_events.append({"type": "node_start", "node": node_name, "timestamp": ts})
+            warnings = output.get("warnings", []) if isinstance(output, dict) else []
+            node_events.append({
+                "type": "node_end",
+                "node": node_name,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "warnings": warnings,
+            })
+            if isinstance(output, dict):
+                if "final_report" in output:
+                    final_report = output["final_report"]
+                if "errors" in output:
+                    collected_errors.extend(output["errors"])
+
+    return {"final_report": final_report, "errors": collected_errors}
+
+
 async def _run_graph(task_id: str):
     """Background coroutine that runs the report graph and updates task state."""
+    from datetime import datetime, timezone
+
     task = _tasks.get(task_id)
     if not task:
         return
@@ -91,13 +125,6 @@ async def _run_graph(task_id: str):
 
     try:
         import functools
-        from datetime import datetime, timezone
-
-        from src.graph.builder import build_report_graph
-        from src.graph.callbacks import NodeEventEmitter
-
-        graph = build_report_graph()
-        emitter = NodeEventEmitter()  # noqa: F841
 
         _state_template: dict = {
             "raw_input": "",
@@ -123,27 +150,26 @@ async def _run_graph(task_id: str):
         else:
             initial_state = {**_state_template, "raw_input": task.input_value}
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
-            None, functools.partial(graph.invoke, initial_state)
+            None,
+            functools.partial(_run_graph_sync, initial_state, task.node_events),
         )
 
-        final = result.get("final_report")
+        final = result.get("final_report") if result else None
         if final:
             from src.agent.report import _final_report_to_markdown
 
             task.result_markdown = _final_report_to_markdown(final)
             task.status = TaskStatus.COMPLETED
         else:
-            errors = result.get("errors", [])
+            errors = result.get("errors", []) if result else []
             task.error = "; ".join(errors) if errors else "No report generated"
             task.status = TaskStatus.FAILED
 
     except Exception as e:
         task.error = str(e)
         task.status = TaskStatus.FAILED
-
-    from datetime import datetime, timezone
 
     task.completed_at = datetime.now(timezone.utc).isoformat()
     task.node_events.append({"type": "status_change", "status": task.status.value})

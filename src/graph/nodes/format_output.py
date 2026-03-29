@@ -45,14 +45,28 @@ def format_output(state: dict) -> dict:
         return {"errors": ["format_output: no report to format"]}
 
     degradation = state.get("degradation_mode", "normal")
-    if degradation == "limited":
-        confidence = "limited"
-    elif degradation == "safe_abort":
-        confidence = "low"
-    else:
-        confidence = "high"
-
     grounding = _compute_grounding_stats(source.claims, source.citations)
+
+    if grounding.total_claims > 0:
+        support_ratio = (grounding.grounded + grounding.partial) / grounding.total_claims
+        if support_ratio >= 0.8:
+            grounding_confidence = "high"
+        elif support_ratio >= 0.5:
+            grounding_confidence = "limited"
+        else:
+            grounding_confidence = "low"
+    else:
+        grounding_confidence = "high"
+
+    _rank = {"high": 0, "limited": 1, "low": 2}
+    if degradation == "safe_abort":
+        degradation_confidence = "low"
+    elif degradation == "limited":
+        degradation_confidence = "limited"
+    else:
+        degradation_confidence = "high"
+
+    confidence = grounding_confidence if _rank[grounding_confidence] > _rank[degradation_confidence] else degradation_confidence
 
     final = FinalReport(
         sections=dict(source.sections),

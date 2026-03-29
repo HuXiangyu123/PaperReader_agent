@@ -49,12 +49,12 @@ def test_policy_limited_confidence():
 
 
 def test_policy_low_confidence():
-    """<50% grounded+partial → degrade."""
+    """<50% grounded+partial → safe_abort."""
     verified = _make_verified(
         ["ungrounded", "ungrounded", "ungrounded", "abstained"]
     )
     result = apply_policy({"verified_report": verified, "degradation_mode": "normal"})
-    assert result.get("degradation_mode") == "limited"
+    assert result.get("degradation_mode") == "safe_abort"
 
 
 def test_policy_no_claims():

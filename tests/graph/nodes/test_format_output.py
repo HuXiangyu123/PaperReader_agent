@@ -23,7 +23,7 @@ def test_format_output_basic():
     assert "final_report" in result
     final = result["final_report"]
     assert final.sections["标题"] == "Test"
-    assert final.report_confidence == "high"
+    assert final.report_confidence == "low"  # 1 ungrounded claim → 0% → low
     assert final.grounding_stats.total_claims == 1
 
 
@@ -89,6 +89,28 @@ def test_format_from_verified_report():
     assert final.grounding_stats.ungrounded == 1
     assert final.grounding_stats.tier_a_ratio == 0.5
     assert final.grounding_stats.tier_b_ratio == 0.5
+    assert final.report_confidence == "limited"  # 1/2 = 50% → limited
+
+
+def test_format_confidence_from_grounding_low():
+    """0% grounded → low confidence even if degradation_mode is normal."""
+    claims = [
+        Claim(id="c1", text="bad claim", citation_labels=[], overall_status="ungrounded"),
+        Claim(id="c2", text="bad claim 2", citation_labels=[], overall_status="ungrounded"),
+    ]
+    verified = VerifiedReport(sections={"标题": "T"}, claims=claims, citations=[])
+    result = format_output({"verified_report": verified, "degradation_mode": "normal"})
+    assert result["final_report"].report_confidence == "low"
+
+
+def test_format_confidence_worse_of_grounding_and_degradation():
+    """Degradation=limited + grounding=high → limited (worse wins)."""
+    claims = [
+        Claim(id="c1", text="g", citation_labels=[], overall_status="grounded"),
+    ]
+    verified = VerifiedReport(sections={"标题": "T"}, claims=claims, citations=[])
+    result = format_output({"verified_report": verified, "degradation_mode": "limited"})
+    assert result["final_report"].report_confidence == "limited"
 
 
 def test_format_prefers_verified_over_draft():

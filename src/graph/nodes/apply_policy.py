@@ -26,7 +26,7 @@ def apply_policy(state: dict) -> dict:
     elif support_ratio >= 0.5:
         new_mode = "limited" if current == "normal" else current
     else:
-        new_mode = "limited" if current == "normal" else current
+        new_mode = "safe_abort" if current in ("normal", "limited") else current
 
     if new_mode != current:
         return {"degradation_mode": new_mode}
