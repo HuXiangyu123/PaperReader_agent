@@ -32,8 +32,16 @@ def _final_report_to_markdown(final_report) -> str:
         for c in final_report.citations:
             lines.append(f"- {c.label} {c.url} — {c.reason}")
 
-    if final_report.report_confidence != "high":
-        lines.append(f"\n---\n*报告置信度: {final_report.report_confidence}*\n")
+    if final_report.grounding_stats:
+        gs = final_report.grounding_stats
+        lines.append("\n## 引用可信度\n")
+        if gs.total_claims > 0:
+            lines.append(f"- Grounded: {gs.grounded}/{gs.total_claims}")
+            lines.append(f"- Partial: {gs.partial}/{gs.total_claims}")
+            lines.append(f"- Ungrounded: {gs.ungrounded}/{gs.total_claims}")
+            lines.append(f"- Abstained: {gs.abstained}/{gs.total_claims}")
+        lines.append(f"- Tier A 来源占比: {round(gs.tier_a_ratio * 100)}%")
+        lines.append(f"- 报告置信度: {final_report.report_confidence}")
 
     return "\n".join(lines)
 

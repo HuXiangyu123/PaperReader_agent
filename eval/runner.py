@@ -53,6 +53,8 @@ def run_eval(
             duration = time.time() - start
 
             if layer >= 1:
+                # TODO: pass tokens_used into run_layer1 cost_guard when generate_literature_report
+                # returns full graph state (currently only markdown; token tracking unavailable here).
                 l1 = run_layer1(report_md, case)
                 result = {
                     "id": case_id,

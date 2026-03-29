@@ -71,7 +71,8 @@ def test_resolve_marks_reachability():
     assert "warnings" in result
 
 
-def test_resolve_fetches_content_for_tier_a_b():
+def test_resolve_fetches_content_when_reachable():
+    """Reachable citations fetch content for every tier (claim judge needs it)."""
     draft = _make_draft(
         citations=[
             Citation(
@@ -97,7 +98,7 @@ def test_resolve_fetches_content_for_tier_a_b():
 
     resolved = result["resolved_report"]
     assert resolved.citations[0].fetched_content == "fetched text"  # Tier A
-    assert resolved.citations[1].fetched_content is None  # Tier D
+    assert resolved.citations[1].fetched_content == "fetched text"  # Tier D, reachable
 
 
 def test_resolve_preserves_sections_and_claims():

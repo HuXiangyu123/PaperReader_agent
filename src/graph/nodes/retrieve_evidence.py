@@ -11,6 +11,7 @@ def retrieve_evidence(state: dict) -> dict:
     query = doc.metadata.abstract or doc.document_text[:2000]
     rag_results: list[RagResult] = []
     web_results: list[WebResult] = []
+    warnings: list[str] = []
 
     try:
         from src.tools.rag_search import rag_search
@@ -21,8 +22,8 @@ def retrieve_evidence(state: dict) -> dict:
                 rag_results.append(
                     RagResult(text=chunk.strip(), doc_id=f"rag-{i}", score=1.0 - i * 0.1)
                 )
-    except Exception:
-        pass
+    except Exception as e:
+        warnings.append(f"retrieve_evidence: RAG search failed: {e}")
 
     try:
         from src.tools.web_fetch import fetch_webpage_text
@@ -35,8 +36,11 @@ def retrieve_evidence(state: dict) -> dict:
                 web_results.append(
                     WebResult(url=result["url"], text=result["text"], status_code=200)
                 )
-    except Exception:
-        pass
+    except Exception as e:
+        warnings.append(f"retrieve_evidence: web search failed: {e}")
 
     evidence = EvidenceBundle(rag_results=rag_results, web_results=web_results)
-    return {"evidence": evidence}
+    result: dict = {"evidence": evidence}
+    if warnings:
+        result["warnings"] = warnings
+    return result

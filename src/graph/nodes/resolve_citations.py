@@ -33,7 +33,7 @@ def resolve_citations(state: dict) -> dict:
         reachable = check_url_reachable_sync(cit.url)
 
         fetched = None
-        if reachable and tier in ("A", "B"):
+        if reachable:
             fetched = _fetch_content_snippet(cit.url)
 
         resolved_cit = cit.model_copy(

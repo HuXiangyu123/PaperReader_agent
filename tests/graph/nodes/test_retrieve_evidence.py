@@ -46,3 +46,7 @@ def test_retrieve_rag_fails_gracefully():
         result = retrieve_evidence({"normalized_doc": doc})
     assert "evidence" in result
     assert len(result["evidence"].rag_results) == 0
+    assert "warnings" in result
+    w = " ".join(result["warnings"])
+    assert "RAG search failed" in w
+    assert "web search failed" in w
